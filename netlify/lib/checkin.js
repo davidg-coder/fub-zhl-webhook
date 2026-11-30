@@ -310,12 +310,18 @@ async function remindOpen({ now = Date.now(), log = console.log } = {}) {
       await store.delete(key);
       continue;
     }
-    if (rec.remindedAt || rec.transcript.length || age < 16 * 3600e3) continue;
-    await slack("chat.postMessage", {
-      channel: rec.channel,
-      thread_ts: rec.ts,
-      text: `<@${rec.agent.slackId}> Quick reminder: how did it go with *${rec.person.name}*? A one-line answer is plenty, I'll log it in FUB for you.`,
-    });
+    // One nudge per check-in: unanswered, stuck on Claudio's follow-up
+    // question, or drafted but never saved. Skip while Claudio owes the reply.
+    const last = rec.transcript[rec.transcript.length - 1];
+    if (rec.remindedAt || age < 16 * 3600e3 || (last && last.from === "Agent")) continue;
+    const who = `*${rec.person.name}*`;
+    const text =
+      rec.status === "planned"
+        ? `<@${rec.agent.slackId}> Your recap for ${who} is drafted but not in FUB yet. Tap ✅ *Save to FUB* above (or reply with changes).`
+        : last
+          ? `<@${rec.agent.slackId}> I still need your answer above about ${who} before I can save anything to FUB. A one-line reply is plenty.`
+          : `<@${rec.agent.slackId}> Quick reminder: how did it go with ${who}? A one-line answer is plenty, I'll log it in FUB for you.`;
+    await slack("chat.postMessage", { channel: rec.channel, thread_ts: rec.ts, text });
     await store.setJSON(`appt/${id}`, { ...rec, remindedAt: now });
     log(`Check-in: reminded ${rec.agent.name} about appointment ${id}`);
   }
@@ -408,7 +414,8 @@ const PLAN_PROMPT = `You are Claudio, the assistant for Power Real Estate Group 
 - If the appointment didn't happen (no-show, cancelled, rescheduled): outcomeId is the matching outcome if one exists, else null; stage stays null (no change); the note says it didn't happen and why, in the agent's words; the task is to reschedule (or the new date if they gave one).
 - stage: only when the answer clearly moves the lead forward, and only to an exact name from the stage list: met and still working it → Met with customer; out looking at homes → Showing Homes; writing offers → Submitting Offers; signed a listing → Listing agreement; in escrow → Under Contract; listing is live → Active Listing; not ready / long-term → Nurture. Otherwise null.
 - task: the agent's next step with a realistic due date (default 2 business days if they gave none). null if there's no next step.
-- reply: friendly, plain, at most 2 sentences, in the language the agent wrote in. When ready, just say you've drafted it and they can tap Save or reply with changes; the plan itself is shown separately.`;
+- reply: friendly, plain, at most 2 sentences, in the language the agent wrote in. When ready, just say you've drafted it and they can tap Save or reply with changes; the plan itself is shown separately.
+- Nothing reaches FUB until the agent taps Save, so never say you've marked, moved, updated, logged or saved anything. While you still have a question, say what you'll do ("Got it, I'll set Ryan to Met with customer. What's the next step…?").`;
 
 async function draftPlan(rec) {
   const [allOutcomes, stages, types] = await Promise.all([fubOutcomes(), checkinStages(), fubApptTypes()]);

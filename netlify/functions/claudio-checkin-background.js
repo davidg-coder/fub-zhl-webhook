@@ -62,7 +62,11 @@ async function respond(rec) {
     await say(rec, plan.reply, planBlocks(rec, plan, rec.planId));
   } else {
     await save(rec);
-    await say(rec, plan.reply);
+    // Agents read a tapped button as done; spell out that nothing is in FUB yet.
+    await say(rec, plan.reply, [
+      { type: "section", text: { type: "mrkdwn", text: plan.reply } },
+      { type: "context", elements: [{ type: "mrkdwn", text: "⏳ Nothing is saved in FUB yet. Reply here and I'll draft it for you to tap *Save*." }] },
+    ]);
   }
 }
 
