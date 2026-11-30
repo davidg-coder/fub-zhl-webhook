@@ -1,8 +1,8 @@
 // Post-appointment check-ins: an hour after a FUB appointment ends, Claudio
 // DMs the agent on Slack ("How did it go with Maria?"). The agent taps an
 // outcome or replies in their own words; Claude turns that into a plan (note,
-// appointment outcome, stage, follow-up task) and nothing is written to FUB
-// until the agent taps Save.
+// appointment outcome, stage, follow-up task). A stage button the agent taps
+// is saved to FUB right away; everything else waits until they tap Save.
 //
 // Records live in the "claudio-checkins" blob store:
 //   appt/<appointmentId>   the check-in (appointment, lead, agent, thread, plan)
@@ -415,7 +415,7 @@ const PLAN_PROMPT = `You are Claudio, the assistant for Power Real Estate Group 
 - stage: only when the answer clearly moves the lead forward, and only to an exact name from the stage list: met and still working it → Met with customer; out looking at homes → Showing Homes; writing offers → Submitting Offers; signed a listing → Listing agreement; in escrow → Under Contract; listing is live → Active Listing; not ready / long-term → Nurture. Otherwise null.
 - task: the agent's next step with a realistic due date (default 2 business days if they gave none). null if there's no next step.
 - reply: friendly, plain, at most 2 sentences, in the language the agent wrote in. When ready, just say you've drafted it and they can tap Save or reply with changes; the plan itself is shown separately.
-- Nothing reaches FUB until the agent taps Save, so never say you've marked, moved, updated, logged or saved anything. While you still have a question, say what you'll do ("Got it, I'll set Ryan to Met with customer. What's the next step…?").`;
+- A stage the agent tapped is already saved in FUB (it shows as the lead's currentStage); you can say so. Nothing else reaches FUB until the agent taps Save, so never say you've logged, noted, scheduled or saved anything else. While you still have a question, say what you'll do ("Stage is updated. What's the next step with Ryan?").`;
 
 async function draftPlan(rec) {
   const [allOutcomes, stages, types] = await Promise.all([fubOutcomes(), checkinStages(), fubApptTypes()]);
@@ -485,6 +485,7 @@ function planBlocks(rec, plan, planId) {
   if (plan.outcomeName) lines.push(`• *Outcome:* ${plan.outcomeName}`);
   if (plan.note) lines.push(`• *Note:* ${plan.note}`);
   if (plan.stage) lines.push(`• *Stage:* ${rec.person.stage || "—"} → *${plan.stage}*`);
+  else if (rec.stageSaved) lines.push(`• *Stage:* ${rec.stageSaved} ✅ (already saved)`);
   if (plan.appointment) {
     const a = plan.appointment;
     const when = new Date(a.start).toLocaleString("en-US", { timeZone: TZ, weekday: "short", month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit" });
@@ -504,8 +505,23 @@ function planBlocks(rec, plan, planId) {
   ];
 }
 
+// The agent who was asked tapped a stage button: that tap is their
+// confirmation, so the stage goes to FUB now instead of waiting for Save.
+// Returns true when FUB took it; on failure the stage stays in the plan and
+// Save retries it.
+async function saveTappedStage(rec, stage) {
+  const stages = await checkinStages();
+  if (!stages.includes(stage) || stage === rec.person.stage || isBackward(rec.person.stage, stage)) return false;
+  await fub(`/people/${rec.person.id}`, { method: "PUT", body: JSON.stringify({ stage }) });
+  rec.stageFrom = rec.person.stage;
+  rec.person.stage = stage;
+  rec.stageSaved = stage;
+  return true;
+}
+
 // Every write runs on the shared key, so it's limited to this check-in's lead
-// and only after the agent who was asked taps Save on this exact plan.
+// and only after the agent who was asked taps Save on this exact plan (or,
+// for the stage alone, taps a stage button: see saveTappedStage).
 async function applyPlan(rec) {
   const { plan } = rec;
   const personId = rec.person.id;
@@ -636,5 +652,6 @@ module.exports = {
   draftPlan,
   planBlocks,
   applyPlan,
+  saveTappedStage,
   FUB_APP,
 };

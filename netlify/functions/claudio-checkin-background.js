@@ -3,7 +3,7 @@
 // Runs as a background function because drafting the plan calls Claude.
 const crypto = require("crypto");
 const {
-  checkinStore, slack, slackGet, verifySlack, askAboutAppointment, fubList, draftPlan, planBlocks, applyPlan, pilotReport, sendMorningPlans, FUB_APP,
+  checkinStore, slack, slackGet, verifySlack, askAboutAppointment, fubList, draftPlan, planBlocks, applyPlan, saveTappedStage, pilotReport, sendMorningPlans, FUB_APP,
 } = require("../lib/checkin");
 const { runDaily, onTaskAction, ownerChannel } = require("../lib/my-tasks");
 
@@ -62,10 +62,13 @@ async function respond(rec) {
     await say(rec, plan.reply, planBlocks(rec, plan, rec.planId));
   } else {
     await save(rec);
-    // Agents read a tapped button as done; spell out that nothing is in FUB yet.
+    // Spell out what is and isn't in FUB yet, so a tap never reads as "all done".
+    const status = rec.stageSaved
+      ? `✅ Stage *${rec.stageSaved}* is saved in FUB. Reply here and I'll draft the note and next step for you to tap *Save*.`
+      : "⏳ Nothing is saved in FUB yet. Reply here and I'll draft it for you to tap *Save*.";
     await say(rec, plan.reply, [
       { type: "section", text: { type: "mrkdwn", text: plan.reply } },
-      { type: "context", elements: [{ type: "mrkdwn", text: "⏳ Nothing is saved in FUB yet. Reply here and I'll draft it for you to tap *Save*." }] },
+      { type: "context", elements: [{ type: "mrkdwn", text: status } ] },
     ]);
   }
 }
@@ -82,6 +85,17 @@ async function onAction(payload) {
   if (/^(outcome|stage):/.test(action.action_id)) {
     if (rec.status === "saved") return;
     const picked = action.text.text;
+    const isStage = action.action_id.startsWith("stage:");
+    // A tapped stage is the agent's confirmation, so it goes to FUB now.
+    let stageNote = "";
+    if (isStage) {
+      try {
+        if (await saveTappedStage(rec, picked)) stageNote = " · ✅ Stage saved in FUB";
+      } catch (err) {
+        console.error(`Check-in: stage save failed for appointment ${rec.appt.id}:`, err.message);
+        stageNote = " · ⚠️ Couldn't save the stage yet, it'll go in with Save";
+      }
+    }
     // Swap the buttons for the choice so it can't be tapped twice.
     await slack("chat.update", {
       channel: rec.channel,
@@ -89,10 +103,14 @@ async function onAction(payload) {
       text: `Appointment with ${rec.person.name}: ${picked}`,
       blocks: [
         payload.message.blocks[0],
-        { type: "context", elements: [{ type: "mrkdwn", text: `You picked *${picked}* · <${FUB_APP}/2/people/view/${rec.person.id}|Open in FUB>` }] },
+        { type: "context", elements: [{ type: "mrkdwn", text: `You picked *${picked}*${stageNote} · <${FUB_APP}/2/people/view/${rec.person.id}|Open in FUB>` }] },
       ],
     });
-    rec.transcript.push({ from: "Agent", text: `${action.action_id.startsWith("stage:") ? "Picked stage" : "Outcome"}: ${picked}` });
+    rec.transcript.push({ from: "Agent", text: `${isStage ? "Picked stage" : "Outcome"}: ${picked}` });
+    if (rec.stageSaved === picked) {
+      console.log(`Check-in: stage ${rec.stageFrom || "—"} -> ${picked} saved on tap for appointment ${rec.appt.id} by ${rec.agent.name}`);
+      await save(rec); // keep the saved stage even if drafting the reply fails
+    }
     await respond(rec);
     return;
   }
