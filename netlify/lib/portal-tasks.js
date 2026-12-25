@@ -23,26 +23,38 @@ const plainText = (text) =>
     .replace(/\s+/g, " ")
     .trim();
 
-const clip = (text, max) => (text ? plainText(text).slice(0, max) || null : null);
+// The last replace drops half an emoji left by the cut, which the database refuses.
+const clip = (text, max) => (text ? plainText(text).slice(0, max).replace(/[\uD800-\uDBFF]$/, "").trim() || null : null);
+
+// The Portal refuses the whole batch over one bad value, so each is checked here.
+const isoTime = (at) => {
+  const d = new Date(at || NaN);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+};
+// Real calendar days only: 2026-02-30 has the right shape and doesn't exist.
+const realDay = (day) => (/^\d{4}-\d{2}-\d{2}$/.test(day || "") && (isoTime(`${day}T00:00:00Z`) || "").startsWith(day) ? day : null);
+const httpsLink = (link) => (/^https:\/\/\S+$/.test(link || "") && link.length <= 2000 && URL.canParse(link) ? link : null);
 
 // Our record in the shape the Portal expects, or null when it can't be sent
-// (no text, or closed without a date: a made-up date would skew the weekly chart).
+// (no text, or no valid date: a made-up date would skew the weekly chart).
 function toPortal(t) {
   const title = clip(t.task, 300);
   const open = t.status === "open";
-  if (!title || !t.createdAt || (!open && !t.closedAt)) return null;
+  const receivedAt = isoTime(t.createdAt);
+  const closedAt = open ? null : isoTime(t.closedAt);
+  if (!t.id || !title || !receivedAt || (!open && !closedAt)) return null;
   return {
     external_id: t.id,
     title,
     requested_by: clip(t.requestedBy, 120),
     origin: t.origin || "meeting",
     meeting_title: clip(t.meeting, 300),
-    meeting_date: t.meetingDate || null,
-    link: /^https:\/\//.test(t.link || "") ? t.link : null,
-    due_date: t.due || null,
+    meeting_date: realDay(t.meetingDate),
+    link: httpsLink(t.link),
+    due_date: realDay(t.due),
     status: t.status,
-    received_at: new Date(t.createdAt).toISOString(),
-    closed_at: open ? null : new Date(t.closedAt).toISOString(),
+    received_at: receivedAt,
+    closed_at: closedAt,
   };
 }
 
