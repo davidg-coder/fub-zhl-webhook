@@ -5,7 +5,7 @@ const crypto = require("crypto");
 const {
   checkinStore, slack, slackGet, verifySlack, askAboutAppointment, fubList, draftPlan, planBlocks, applyPlan, saveTappedStage, pilotReport, sendMorningPlans, FUB_APP,
 } = require("../lib/checkin");
-const { runDaily, onTaskAction, ownerChannel } = require("../lib/my-tasks");
+const { runDaily, onTaskAction, addSlackTask, ownerChannel } = require("../lib/my-tasks");
 
 exports.handler = async (event) => {
   let body;
@@ -187,6 +187,12 @@ async function onMessage(ev) {
   // "tasks": David re-runs his meeting-task scan and reminder (lib/my-tasks.js).
   if (/^(my )?tasks$/i.test(text) && !ev.thread_ts && ev.user === (await ownerChannel()).userId) {
     await runDaily();
+    return;
+  }
+  // "task: ...": David adds one himself.
+  const newTask = text.match(/^task\s*:\s*(\S.*)$/is);
+  if (newTask && !ev.thread_ts && ev.user === (await ownerChannel()).userId) {
+    await addSlackTask(ev, newTask[1]);
     return;
   }
   const test = text.match(/^(?:test|check-?in)(?:\s+(.*))?$/is);

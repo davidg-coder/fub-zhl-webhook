@@ -2,7 +2,9 @@
 // Meet notes and transcripts in his Drive (his own and the ones shared with
 // him), asks Claude for the action items that are HIS, and DMs him every open
 // task with ✅ Done / Not mine buttons. A task keeps showing up each morning
-// until he taps one of them.
+// until he taps one of them. He can also add one himself by DMing the bot
+// "task: ...". Every task is copied to the Portal's Command Center
+// (lib/portal-tasks.js).
 //
 // Drive access is David's own OAuth (the same Google client and refresh token
 // as the Prep Hub Meet setup, fub-zillow-bot/meet_oauth_token.json; needs the
@@ -18,6 +20,7 @@ const { getStore } = require("@netlify/blobs");
 const Anthropic = require("@anthropic-ai/sdk");
 const { slack, slackGet } = require("./checkin");
 const { addUsage, emptyUsage, logUsage, pacificDay } = require("./usage-log");
+const { pushTasks } = require("./portal-tasks");
 
 const MODEL = process.env.MY_TASKS_MODEL || "claude-sonnet-5-5";
 const OWNER_EMAIL = process.env.MY_TASKS_EMAIL || "davidg@powerreteam.com";
@@ -209,13 +212,81 @@ async function scanDrive({ log = console.log } = {}) {
   return { docs: fresh.length, added };
 }
 
+// "today", "tomorrow", "12/30", "12/30/2026" or "2026-12-30" as YYYY-MM-DD, else null.
+// A month/day without a year that is already past means next year.
+function parseDue(text, today = pacificDay()) {
+  const t = text.trim().toLowerCase();
+  if (t === "today") return today;
+  if (t === "tomorrow") return new Date(Date.parse(`${today}T12:00:00Z`) + 864e5).toISOString().slice(0, 10);
+  const iso = t.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  const us = t.match(/^(\d{1,2})\/(\d{1,2})(?:\/(\d{4}|\d{2}))?$/);
+  if (!iso && !us) return null;
+  const [y, m, d] = iso ? iso.slice(1) : [us[3] ? us[3].padStart(4, "20") : null, us[1], us[2]];
+  const day = (year) => {
+    const date = new Date(Date.UTC(year, m - 1, d));
+    return date.getUTCMonth() === m - 1 && date.getUTCDate() === Number(d) ? date.toISOString().slice(0, 10) : null;
+  };
+  if (y) return day(Number(y));
+  const thisYear = Number(today.slice(0, 4));
+  const guess = day(thisYear);
+  return guess && guess < today ? day(thisYear + 1) : guess;
+}
+
+// "task: Fix the ZHL count | from Jeff | due 12/30". The two extras are optional
+// and go in any order; a part we can't read stays in the task text. The | inside
+// a Slack link (<url|label>) doesn't count as a separator.
+function parseTaskText(text, today) {
+  const [first, ...parts] = text.split(/\|(?![^<>]*>)/).map((p) => p.trim()).filter(Boolean);
+  const out = { task: first, requestedBy: null, due: null };
+  for (const part of parts) {
+    const from = part.match(/^from\s+(.+)$/i);
+    const due = part.match(/^due\s+(.+)$/i);
+    const day = due && parseDue(due[1], today);
+    if (from) out.requestedBy = from[1];
+    else if (day) out.due = day;
+    else out.task += ` | ${part}`;
+  }
+  return out;
+}
+
+// Swaps <@U123> mentions for the person's name, so the Portal can show them too.
+async function withNames(text) {
+  let out = text;
+  for (const id of new Set([...text.matchAll(/<@(\w+)(?:\|[^>]*)?>/g)].map((m) => m[1]))) {
+    const user = await slackGet("users.info", { user: id }).then((r) => r.user, () => null);
+    const name = user && ((user.profile && user.profile.real_name) || user.real_name || user.name);
+    if (name) out = out.replace(new RegExp(`<@${id}(?:\\|[^>]*)?>`, "g"), () => name);
+  }
+  return out;
+}
+
+// Saves a task David wrote in the DM and answers with it and its buttons.
+async function addSlackTask(ev, text) {
+  const { task, requestedBy, due } = parseTaskText(await withNames(text));
+  if (!task) return;
+  const record = {
+    id: crypto.createHash("sha1").update(`slack|${ev.channel}|${ev.ts}`).digest("hex").slice(0, 12),
+    task,
+    due,
+    requestedBy,
+    origin: "slack",
+    createdAt: Date.now(),
+    status: "open",
+  };
+  await store().setJSON(`task/${record.id}`, record);
+  await Promise.all([
+    slack("chat.postMessage", { channel: ev.channel, text: `Added to your tasks: ${task}`, blocks: taskBlocks(record, pacificDay(), true), unfurl_links: false }),
+    pushTasks([record]),
+  ]);
+}
+
 // ---------- Slack ----------
 
 const shortDate = (day) => new Date(`${day}T12:00:00Z`).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
 const daysBetween = (fromDay, toDay) => Math.round((Date.parse(`${toDay}T12:00:00Z`) - Date.parse(`${fromDay}T12:00:00Z`)) / 864e5);
 
 function taskBlocks(t, today, isNew) {
-  const bits = [`<${t.link}|${t.meeting} · ${shortDate(t.meetingDate)}>`];
+  const bits = [t.link ? `<${t.link}|${t.meeting} · ${shortDate(t.meetingDate)}>` : "added in Slack"];
   if (t.requestedBy) bits.push(`asked by ${t.requestedBy}`);
   if (t.due) bits.push(t.due < today ? `🔴 *was due ${shortDate(t.due)}*` : t.due === today ? "🟠 *due today*" : `due ${shortDate(t.due)}`);
   const age = daysBetween(pacificDay(new Date(t.createdAt)), today);
@@ -249,7 +320,7 @@ async function sendReminder({ newIds = new Set(), warning } = {}) {
   const warn = warning ? [{ type: "context", elements: [{ type: "mrkdwn", text: `⚠️ ${warning}` }] }] : [];
 
   if (!open.length) {
-    const text = "🎉 No open tasks from your meetings. I'll check your Drive again tomorrow at 8 AM.";
+    const text = "🎉 No open tasks. I'll check your Drive for new meeting tasks tomorrow at 8 AM.";
     await slack("chat.postMessage", { channel, text, blocks: [{ type: "section", text: { type: "mrkdwn", text } }, ...warn] });
     return 0;
   }
@@ -260,14 +331,14 @@ async function sendReminder({ newIds = new Set(), warning } = {}) {
   for (let i = 0; i < open.length; i += TASKS_PER_MESSAGE) {
     const chunk = open.slice(i, i + TASKS_PER_MESSAGE);
     const head = i === 0
-      ? [{ type: "header", text: { type: "plain_text", text: "📋 Your tasks from meetings" } }, { type: "context", elements: [{ type: "mrkdwn", text: summary }] }, ...warn]
+      ? [{ type: "header", text: { type: "plain_text", text: "📋 Your tasks" } }, { type: "context", elements: [{ type: "mrkdwn", text: summary }] }, ...warn]
       : [];
     const foot = i + TASKS_PER_MESSAGE >= open.length
       ? [{ type: "context", elements: [{ type: "mrkdwn", text: "Tap ✅ Done when it's finished. I'll remind you every weekday at 8 AM until then." }] }]
       : [];
     await slack("chat.postMessage", {
       channel,
-      text: `📋 Your tasks from meetings: ${summary}`,
+      text: `📋 Your tasks: ${summary}`,
       blocks: [...head, ...chunk.flatMap((t) => taskBlocks(t, today, newIds.has(t.id))), ...foot],
       unfurl_links: false,
     });
@@ -290,6 +361,8 @@ async function runDaily({ log = console.log } = {}) {
   const newIds = new Set((await allTasks()).map((t) => t.id).filter((id) => !before.has(id)));
   await sendReminder({ newIds, warning });
   await store().set(`sent/${pacificDay()}`, String(Date.now()));
+  const { sent, failed } = await pushTasks(await allTasks(), { log });
+  if (sent || failed) log(`My tasks: sent ${sent} task(s) to the Portal, ${failed} failed`);
 }
 
 // ✅ Done / Not mine on a reminder: update the task and cross it out in place.
@@ -312,7 +385,10 @@ async function onTaskAction(payload) {
     }
     return b;
   });
-  await slack("chat.update", { channel: payload.channel.id, ts: payload.message.ts, text: payload.message.text, blocks });
+  await Promise.all([
+    slack("chat.update", { channel: payload.channel.id, ts: payload.message.ts, text: payload.message.text, blocks }),
+    pushTasks([task]),
+  ]);
 }
 
-module.exports = { runDaily, scanDrive, sendReminder, onTaskAction, store, ownerChannel, OWNER_EMAIL };
+module.exports = { runDaily, scanDrive, sendReminder, onTaskAction, addSlackTask, parseTaskText, store, ownerChannel, OWNER_EMAIL };
